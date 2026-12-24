@@ -30,3 +30,15 @@ for t in 1 2 4 8 0; do
 ./openmp/mining_openmp --mode bench --difficulty 16 --limit 1048576 --schedule $sched --threads $t --runs 5 --csv results/benchmark.csv
 done
 done
+
+# Option A: Delete old CSV and start fresh (or use `mv` to back it up)
+
+mv results/benchmark.csv results/benchmark_old.csv
+
+# Option B: Re-run difficulty 22 with --limit 6000000 (covers nonce 5493501)
+
+for sched in static dynamic; do
+for t in 1 2 4 8 0; do
+./openmp/mining_openmp --mode mine --difficulty 22 --limit 6000000 --schedule $sched --threads $t --runs 5 --csv results/benchmark_diff22.csv
+done
+done
