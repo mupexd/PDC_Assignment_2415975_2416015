@@ -1,21 +1,3 @@
-// ============================================================================
-//  mining_cuda.cu
-//  Parallel Proof-of-Work Nonce Discovery - CUDA implementation (Task 3)
-//
-//  Build:  nvcc -O3 -arch=sm_86 mining_cuda.cu -o mining_cuda
-//          (e.g. -arch=sm_75 for Turing, sm_86 for Ampere, sm_89 for Ada)
-//
-//  Usage:
-//    ./mining_cuda --difficulty 20 --mode mine   --block 256 --blocks 1024 --repeats 5
-//    ./mining_cuda --difficulty 20 --mode fixed  --count 4194304 --block 256 --repeats 5
-//
-//  Modes
-//    mine  : grid-stride search, stops (via early-exit flag) when nonce found;
-//            atomicMin guarantees the SMALLEST valid nonce is reported.
-//    fixed : hashes every candidate in [0, count) exactly once (Experiment F),
-//            no early exit; records smallest valid nonce inside the range.
-// ============================================================================
-
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <cstdlib>
@@ -83,21 +65,6 @@ __device__ __constant__ uint32_t K[64] = {
     0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
 };
 
-// Pre-compute the 16-word message block words [0..9] (first 40 bytes) once:
-//  bytes 0..22  = header ASCII
-//  bytes 23..30 = 8 hex ASCII digits of nonce
-//  byte  31     = 0x80  (pad start)
-//  bytes 32..55 = zeros
-//  bytes 56..63 = bit length = 248 bits = 0xF8, big-endian
-//  -> Since message is always 31 bytes, words 10..14 are 0 and word 15 = 248<<? ...
-//  Actually total block is 64 bytes; length field sits in the last 8 bytes.
-//  We build the 16 words directly from a 64-byte buffer in shared/registers.
-
-struct MsgTemplate {
-    // words 0..5: bytes 0..23, words 6..7 partially used for nonce bytes 23..30
-    uint32_t w[8];   // header words (bytes 0..30 packed into 8 words, with byte 31 = 0x80)
-};
-
 __device__ __forceinline__ uint32_t hex_nibble_to_ascii(uint32_t nib) {
     // 0..9 -> '0'..'9' (0x30..0x39), 10..15 -> 'a'..'f' (0x61..0x66)
     return nib < 10 ? (0x30u + nib) : (0x61u + (nib - 10));
@@ -107,29 +74,8 @@ __device__ __forceinline__ uint32_t hex_nibble_to_ascii(uint32_t nib) {
 __device__ __forceinline__ void build_block(uint32_t nonce,
                                             const uint32_t hdr_words[8],
                                             uint32_t W[16]) {
-    // Words 0..5 and lower 3 bytes of word 6 come from header (bytes 0..22).
-    // bytes 0..19  -> W0..W4
-    // bytes 20..22 -> W5 low 3 bytes (24 bits) : 0x00hhh? no: header bytes.
-    // Simpler: reconstruct byte-by-byte.  header is 23 bytes, nonce hex 8 bytes.
-    // The template already packs header + 0x80 at byte 31?  No: byte 31 is
-    // used by the hex string (bytes 23..30 = hex, byte 31 = 0x80).
-    // We store bytes 0..30 in hdr_words and inject hex digits into bytes 23..30.
-
-    // Copy header words (bytes 0..30 in big-endian word order).
+    // Header = bytes 0..22, nonce hex = bytes 23..30, padding 0x80 = byte 31.
     for (int i = 0; i < 8; ++i) W[i] = hdr_words[i];
-    // Bytes 23..30 (hex digits) live in W5 high byte?  Let's recompute:
-    //   W0 = b0 b1 b2 b3
-    //   W1 = b4..b7
-    //   W2 = b8..b11
-    //   W3 = b12..b15
-    //   W4 = b16..b19
-    //   W5 = b20 b21 b22 b23   <- b23 is first hex digit!
-    //   W6 = b24..b27
-    //   W7 = b28 b29 b30 b31   <- b31 is 0x80
-    // The template hdr_words has bytes 0..22 in place and bytes 23..31 as:
-    //   byte23..30 = 0x00 placeholder (to be overwritten), byte31 = 0x80.
-    // We overwrite bytes 23..30 with the 8 hex digits.
-    // Build hex digits d0..d7 (d0 = MSB nibble of nonce).
     uint32_t d0 = hex_nibble_to_ascii((nonce >> 28) & 0xF);
     uint32_t d1 = hex_nibble_to_ascii((nonce >> 24) & 0xF);
     uint32_t d2 = hex_nibble_to_ascii((nonce >> 20) & 0xF);
@@ -169,7 +115,7 @@ __device__ __forceinline__ void sha256_single_block(const uint32_t W_in[16],
             uint32_t w15 = W[(i - 15) & 15];
             uint32_t w2  = W[(i -  2) & 15];
             uint32_t w16 = W[(i - 16) & 15];
-            wi = sigma1(w15) + w16 + sigma0(w2) + W[(i - 7) & 15];
+            wi = sigma1(w2) + w16 + sigma0(w15) + W[(i - 7) & 15];
             W[i & 15] = wi;
         }
         uint32_t t1 = h + Sigma1(e) + Ch(e, f, g) + K[i] + wi;
@@ -201,71 +147,43 @@ __device__ __forceinline__ bool passes_difficulty(const uint32_t dig[8], int D) 
 }
 
 
-//  Kernel globals (device-side shared state)
+//  Kernel shared state
+static const unsigned long long NOT_FOUND = ~0ull;   // outside the nonce range
+
 struct Result {
-    unsigned long long best_nonce;   // atomicMin target, init 0xFFFFFFFF
+    unsigned long long best_nonce;   // atomicMin target
     unsigned long long hashes;       // atomicAdd counter
 };
 
-
-//  Mining kernel: grid-stride loop, early exit when a valid nonce is found.
-//  atomicMin on best_nonce guarantees the SMALLEST valid nonce is reported.
-__global__ void mine_kernel(const uint32_t hdr_words[8], int difficulty,
-                            Result* res) {
+// Hashes every nonce in [start, end) exactly once using a grid-stride loop.
+__global__ void search_kernel(const uint32_t* hdr_words, int difficulty,
+                              uint64_t start, uint64_t end, Result* res) {
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
 
-    for (uint64_t n = tid; n <= NONCE_MAX; n += stride) {
-        // Early exit: if a valid nonce has already been found, stop.
-        if (res->best_nonce != 0xFFFFFFFFull) return;
+    unsigned long long local_hashes = 0;
+    unsigned long long local_best = NOT_FOUND;
 
-        uint32_t W[16];
+    for (uint64_t n = start + tid; n < end; n += stride) {
+        uint32_t W[16], dig[8];
         build_block((uint32_t)n, hdr_words, W);
-        uint32_t dig[8];
-        sha256_single_block(W, dig);
-
-        // One hash counted per candidate examined.
-        atomicAdd(&res->hashes, 1ull);
-
-        if (passes_difficulty(dig, difficulty)) {
-            atomicMin(&res->best_nonce, (unsigned long long)n);
-            // Do NOT return here: other threads may hold smaller valid nonces.
-            // They will atomicMin as well; grid-stride loop checks the flag
-            // at the top of the next iteration and exits.
-        }
-    }
-}
-
-
-//  Fixed-workload kernel: hashes every candidate in [0, count) exactly once.
-//  No early exit.  Records smallest valid nonce inside the range (if any).
-__global__ void fixed_kernel(const uint32_t hdr_words[8], int difficulty,
-                             uint64_t count, Result* res) {
-    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
-
-    uint64_t local_hashes = 0;
-    uint64_t local_best = 0xFFFFFFFFull;
-
-    for (uint64_t n = tid; n < count; n += stride) {
-        uint32_t W[16];
-        build_block((uint32_t)n, hdr_words, W);
-        uint32_t dig[8];
         sha256_single_block(W, dig);
         ++local_hashes;
-
-        if (passes_difficulty(dig, difficulty)) {
-            if (n < local_best) local_best = n;
-        }
+        if (passes_difficulty(dig, difficulty) && n < local_best) local_best = n;
     }
-    atomicAdd(&res->hashes, (unsigned long long)local_hashes);
-    if (local_best != 0xFFFFFFFFull)
-        atomicMin(&res->best_nonce, (unsigned long long)local_best);
+    atomicAdd(&res->hashes, local_hashes);
+    if (local_best != NOT_FOUND) atomicMin(&res->best_nonce, local_best);
 }
 
-// ----------------------------------------------------------------------------
+// Returns the GPU's digest of the winning nonce so the CPU can check it.
+__global__ void digest_kernel(const uint32_t* hdr_words, uint32_t nonce,
+                              uint32_t* out) {
+    uint32_t W[16];
+    build_block(nonce, hdr_words, W);
+    sha256_single_block(W, out);
+}
+
 //  Host helpers
-// ----------------------------------------------------------------------------
 static void build_header_words(uint32_t hdr_words[8]) {
     // Pack header (23 bytes) into bytes 0..22 of a 64-byte block.
     // Bytes 23..30 = placeholder (overwritten per-nonce by kernel),
@@ -335,162 +253,146 @@ static std::string digest_hex(const uint8_t d[32]) {
     return s;
 }
 
-static bool host_verify(uint64_t nonce, int difficulty, const std::string& expect_hex) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%s%08llx", HEADER, (unsigned long long)nonce);
-    uint8_t dig[32];
-    sha256_host((const uint8_t*)buf, strlen(buf), dig);
-    std::string got = digest_hex(dig);
-    if (got != expect_hex) return false;
-    // bit-prefix test
-    int need = difficulty;
-    int byte_i = 0;
-    while (need > 0) {
-        int take = (need >= 8) ? 8 : need;
-        uint8_t b = dig[byte_i++];
-        uint8_t mask = (uint8_t)(0xFF << (8 - take));
-        if (b & mask) return false;
-        need -= take;
-    }
+static bool passes_host(const uint8_t d[32], int bits) {
+    for (int i = 0; i < bits; ++i)
+        if (d[i / 8] & (0x80 >> (i % 8))) return false;
     return true;
 }
 
-
 //  Main
-struct Args {
-    int difficulty = 20;
-    std::string mode = "mine";
-    int block = 256;
-    int blocks = 1024;
-    uint64_t count = 0;      // for fixed mode
-    int repeats = 5;
-};
-
-static Args parse_args(int argc, char** argv) {
-    Args a;
-    for (int i = 1; i < argc; ++i) {
-        std::string s = argv[i];
-        if (s == "--difficulty" && i+1 < argc) a.difficulty = atoi(argv[++i]);
-        else if (s == "--mode" && i+1 < argc) a.mode = argv[++i];
-        else if (s == "--block" && i+1 < argc) a.block = atoi(argv[++i]);
-        else if (s == "--blocks" && i+1 < argc) a.blocks = atoi(argv[++i]);
-        else if (s == "--count" && i+1 < argc) a.count = strtoull(argv[++i], nullptr, 0);
-        else if (s == "--repeats" && i+1 < argc) a.repeats = atoi(argv[++i]);
-    }
-    return a;
-}
-
 int main(int argc, char** argv) {
-    Args a = parse_args(argc, argv);
+    std::string mode = "mine";
+    int difficulty = 16, block = 256, blocks = 1024, runs = 5;
+    uint64_t limit = 0, batch = 1ull << 20;
+    const char* csv_path = nullptr;
 
-    // Prepare header words (host) and copy to device constant-like array.
+    for (int i = 1; i + 1 < argc; i += 2) {
+        std::string k = argv[i];
+        const char* v = argv[i + 1];
+        if (k == "--mode") mode = v;
+        else if (k == "--difficulty") difficulty = atoi(v);
+        else if (k == "--block") block = atoi(v);
+        else if (k == "--blocks") blocks = atoi(v);
+        else if (k == "--limit") limit = strtoull(v, nullptr, 10);
+        else if (k == "--batch") batch = strtoull(v, nullptr, 10);
+        else if (k == "--runs") runs = atoi(v);
+        else if (k == "--csv") csv_path = v;
+        else { fprintf(stderr, "Unknown option %s\n", argv[i]); return 1; }
+    }
+    bool bench = (mode == "bench");
+    if ((!bench && mode != "mine") || difficulty < 1 || difficulty > 32 ||
+        block < 1 || block > 1024 || blocks < 1 || batch < 1 || runs < 1) {
+        fprintf(stderr, "Invalid arguments\n");
+        return 1;
+    }
+    const uint64_t range = (uint64_t)NONCE_MAX + 1;
+    if (limit == 0) limit = bench ? (1ull << 18) : range;
+    if (limit > range) limit = range;
+    // Bench mode covers the whole workload in one launch.
+    const uint64_t step = bench ? limit : batch;
+
     uint32_t hdr_host[8];
     build_header_words(hdr_host);
-    uint32_t* d_hdr = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_hdr, 8 * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemcpy(d_hdr, hdr_host, 8 * sizeof(uint32_t), cudaMemcpyHostToDevice));
-
+    uint32_t *d_hdr = nullptr, *d_dig = nullptr;
     Result* d_res = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_hdr, sizeof(hdr_host)));
+    CUDA_CHECK(cudaMalloc(&d_dig, 8 * sizeof(uint32_t)));
     CUDA_CHECK(cudaMalloc(&d_res, sizeof(Result)));
+    CUDA_CHECK(cudaMemcpy(d_hdr, hdr_host, sizeof(hdr_host), cudaMemcpyHostToDevice));
 
-    // Warm-up (not timed) to populate caches / JIT.
-    {
-        Result init{0xFFFFFFFFull, 0ull};
-        CUDA_CHECK(cudaMemcpy(d_res, &init, sizeof(Result), cudaMemcpyHostToDevice));
-        if (a.mode == "fixed" && a.count > 0) {
-            fixed_kernel<<<a.blocks, a.block>>>(d_hdr, a.difficulty, a.count, d_res);
-        } else {
-            mine_kernel<<<a.blocks, a.block>>>(d_hdr, a.difficulty, d_res);
-        }
-        CUDA_CHECK(cudaDeviceSynchronize());
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    // Warm-up (not timed).
+    Result init{NOT_FOUND, 0};
+    CUDA_CHECK(cudaMemcpy(d_res, &init, sizeof(Result), cudaMemcpyHostToDevice));
+    search_kernel<<<blocks, block>>>(d_hdr, difficulty, 0, 4096, d_res);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    FILE* csv = nullptr;
+    if (csv_path) {
+        csv = fopen(csv_path, "a");
+        if (!csv) { fprintf(stderr, "Cannot open %s\n", csv_path); return 1; }
+        fseek(csv, 0, SEEK_END);
+        if (ftell(csv) == 0)
+            fprintf(csv, "mode,difficulty,candidates,block,grid,batch,run,kernel_ms,e2e_ms,"
+                         "hashes,kernel_mh_s,e2e_mh_s,found,nonce,hex_nonce,digest\n");
     }
 
-    std::vector<double> kern_ms, e2e_ms, hashes_vec;
-
-    for (int rep = 0; rep < a.repeats; ++rep) {
-        Result init{0xFFFFFFFFull, 0ull};
-        CUDA_CHECK(cudaMemcpy(d_res, &init, sizeof(Result), cudaMemcpyHostToDevice));
-
-        // End-to-end timer (host-side, includes launch + sync).
+    std::vector<double> kt, et;
+    for (int r = 1; r <= runs; ++r) {
+        // End-to-end: state reset, all launches, result copy-back.
         auto t0 = std::chrono::steady_clock::now();
+        double kernel_ms = 0;
+        Result res{NOT_FOUND, 0};
+        CUDA_CHECK(cudaMemcpy(d_res, &res, sizeof(Result), cudaMemcpyHostToDevice));
 
-        cudaEvent_t ev0, ev1;
-        CUDA_CHECK(cudaEventCreate(&ev0));
-        CUDA_CHECK(cudaEventCreate(&ev1));
-        CUDA_CHECK(cudaEventRecord(ev0));
-
-        if (a.mode == "fixed" && a.count > 0) {
-            fixed_kernel<<<a.blocks, a.block>>>(d_hdr, a.difficulty, a.count, d_res);
-        } else {
-            mine_kernel<<<a.blocks, a.block>>>(d_hdr, a.difficulty, d_res);
+        for (uint64_t start = 0; start < limit && res.best_nonce == NOT_FOUND; start += step) {
+            uint64_t end = std::min(start + step, limit);
+            CUDA_CHECK(cudaEventRecord(ev0));
+            search_kernel<<<blocks, block>>>(d_hdr, difficulty, start, end, d_res);
+            CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            kernel_ms += ms;
+            CUDA_CHECK(cudaMemcpy(&res, d_res, sizeof(Result), cudaMemcpyDeviceToHost));
         }
-
-        CUDA_CHECK(cudaEventRecord(ev1));
-        CUDA_CHECK(cudaEventSynchronize(ev1));
-
         auto t1 = std::chrono::steady_clock::now();
+        double e2e_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-        float kms = 0.f;
-        CUDA_CHECK(cudaEventElapsedTime(&kms, ev0, ev1));
-        CUDA_CHECK(cudaEventDestroy(ev0));
-        CUDA_CHECK(cudaEventDestroy(ev1));
-
-        Result hres;
-        CUDA_CHECK(cudaMemcpy(&hres, d_res, sizeof(Result), cudaMemcpyDeviceToHost));
-
-        double ems = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        kern_ms.push_back(kms);
-        e2e_ms.push_back(ems);
-        hashes_vec.push_back((double)hres.hashes);
-
-        // Independent CPU verification of the reported nonce (requirement 6).
-        if (hres.best_nonce != 0xFFFFFFFFull) {
-            char buf[64];
-            snprintf(buf, sizeof(buf), "%s%08llx", HEADER,
-                     (unsigned long long)hres.best_nonce);
+        // Independent CPU verification (not timed).
+        bool found = res.best_nonce != NOT_FOUND;
+        uint32_t nonce = found ? (uint32_t)res.best_nonce : 0;
+        std::string hex;
+        if (found) {
+            digest_kernel<<<1, 1>>>(d_hdr, nonce, d_dig);
+            CUDA_CHECK(cudaGetLastError());
+            uint32_t words[8];
+            CUDA_CHECK(cudaMemcpy(words, d_dig, sizeof(words), cudaMemcpyDeviceToHost));
+            char gpu_hex[65], msg[64];
+            for (int i = 0; i < 8; ++i) snprintf(gpu_hex + 8 * i, 9, "%08x", words[i]);
+            snprintf(msg, sizeof(msg), "%s%08x", HEADER, nonce);
             uint8_t dig[32];
-            sha256_host((const uint8_t*)buf, strlen(buf), dig);
-            std::string hex = digest_hex(dig);
-            if (!host_verify(hres.best_nonce, a.difficulty, hex)) {
-                fprintf(stderr, "VERIFICATION FAILED for nonce %llu\n",
-                        (unsigned long long)hres.best_nonce);
+            sha256_host((const uint8_t*)msg, strlen(msg), dig);
+            hex = digest_hex(dig);
+            if (hex != gpu_hex || !passes_host(dig, difficulty)) {
+                fprintf(stderr, "VERIFICATION FAILED for nonce %u\n", nonce);
                 return 1;
             }
-            if (rep == 0) {
-                printf("MODE=%s DIFF=%d BLOCK=%d GRID=%d HASHES=%llu NONCE=%llu DIGEST=%s\n",
-                       a.mode.c_str(), a.difficulty, a.block, a.blocks,
-                       (unsigned long long)hres.hashes,
-                       (unsigned long long)hres.best_nonce, hex.c_str());
-            }
-        } else if (rep == 0) {
-            printf("MODE=%s DIFF=%d BLOCK=%d GRID=%d HASHES=%llu NONCE=NONE\n",
-                   a.mode.c_str(), a.difficulty, a.block, a.blocks,
-                   (unsigned long long)hres.hashes);
         }
+
+        kt.push_back(kernel_ms);
+        et.push_back(e2e_ms);
+        double kr = res.hashes / kernel_ms / 1000.0, er = res.hashes / e2e_ms / 1000.0;
+        printf("[CUDA][%s] diff=%d block=%d grid=%d run=%d kernel=%.3fms e2e=%.3fms "
+               "hashes=%llu found=%d nonce=%u digest=%s\n",
+               mode.c_str(), difficulty, block, blocks, r, kernel_ms, e2e_ms,
+               res.hashes, (int)found, nonce, hex.c_str());
+        if (csv)
+            fprintf(csv, "%s,%d,%llu,%d,%d,%llu,%d,%.4f,%.4f,%llu,%.4f,%.4f,%d,%u,%08x,%s\n",
+                    mode.c_str(), difficulty, (unsigned long long)limit, block, blocks,
+                    (unsigned long long)step, r, kernel_ms, e2e_ms, res.hashes, kr, er,
+                    (int)found, nonce, nonce, hex.c_str());
     }
 
-    // Statistics (mean, std) over repeats.
-    auto mean_std = [](const std::vector<double>& v, double& m, double& s) {
-        double sum = 0; for (double x : v) sum += x;
-        m = sum / v.size();
-        double sq = 0; for (double x : v) sq += (x - m) * (x - m);
-        s = std::sqrt(sq / v.size());
+    auto report = [](const char* name, const std::vector<double>& v) {
+        double m = 0, q = 0;
+        for (double x : v) m += x / v.size();
+        for (double x : v) q += (x - m) * (x - m) / v.size();
+        printf("Summary %s: mean=%.4fms sd=%.4fms\n", name, m, std::sqrt(q));
     };
-    double km, ks, em, es, hm, hs;
-    mean_std(kern_ms, km, ks);
-    mean_std(e2e_ms, em, es);
-    mean_std(hashes_vec, hm, hs);
+    report("kernel", kt);
+    report("end-to-end", et);
 
-    double mh_s_kernel = (hm / km) / 1000.0;   // hashes / ms / 1000 = MH/s
-    double mh_s_e2e    = (hm / em) / 1000.0;
-
-    printf("SUMMARY mode=%s diff=%d block=%d grid=%d repeats=%d "
-           "kernel_ms=%.4f+/-%.4f e2e_ms=%.4f+/-%.4f "
-           "hashes=%.0f kernel_MHps=%.4f e2e_MHps=%.4f\n",
-           a.mode.c_str(), a.difficulty, a.block, a.blocks, a.repeats,
-           km, ks, em, es, hm, mh_s_kernel, mh_s_e2e);
-
+    if (csv) fclose(csv);
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
     CUDA_CHECK(cudaFree(d_hdr));
+    CUDA_CHECK(cudaFree(d_dig));
     CUDA_CHECK(cudaFree(d_res));
     return 0;
 }
