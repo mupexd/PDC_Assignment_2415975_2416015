@@ -103,6 +103,13 @@ int main(int argc, char** argv) {
         uint8_t best_hash[32] = {0};
 
         double t0 = now_ms();
+        // Mining: search ascending batches and stop after the first batch with a
+        // hit (so the minimum is the smallest nonce). Bench: one full batch.
+        const uint64_t batch = is_bench
+            ? max_candidates
+            : static_cast<uint64_t>(chunk > 0 ? chunk : 4096) * actual_threads * 8;
+        for (uint64_t start = 0; start < max_candidates && !found; start += batch) {
+        const uint64_t end = (start + batch < max_candidates) ? start + batch : max_candidates;
         #pragma omp parallel reduction(+:total_hashes)
         {
             uint64_t local_hashes = 0;
@@ -111,7 +118,7 @@ int main(int argc, char** argv) {
             uint8_t local_hash[32] = {0};
 
             #pragma omp for schedule(runtime)
-            for (uint64_t n = 0; n < max_candidates; ++n) {
+            for (uint64_t n = start; n < end; ++n) {
                 uint32_t cand = static_cast<uint32_t>(n);
                 uint8_t h[32];
                 compute_sha256_nonce(cand, h);
@@ -138,6 +145,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+        }
         }
         double elapsed = now_ms() - t0;
         times[static_cast<size_t>(r - 1)] = elapsed;
