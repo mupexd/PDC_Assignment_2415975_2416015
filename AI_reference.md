@@ -14,10 +14,9 @@ AI used: Gemini (Google).
 2. "git push origin main seem failed to push some refs non-fast-forward"
 3. "is it correct this command to run the OpenMP mining since the result keep stuck?"
 
-AI reference
+## AI used: Claude (Anthropic), model Claude Sonnet 5.5.
 
-AI used: Claude (Anthropic), model Claude Sonnet 5.5.
+# How AI was used
 
-How AI was used
--asked what the hardware info needed to be check before compiling and running the CUDA mining .
--We asked how to combine the benchmark.csv that only contain OpenMP result with the CUDA.csv result
+- asked what the hardware info needed to be check before compiling and running the CUDA mining .
+- We asked how to combine the benchmark.csv that only contain OpenMP result with the CUDA.csv result
